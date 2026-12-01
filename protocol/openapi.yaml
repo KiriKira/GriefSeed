@@ -582,6 +582,97 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/RemoteCall'}
         '404': {description: Call is unavailable to this client.}
+  /pairings/client-code:
+    post:
+      operationId: createGatewayClientCode
+      description: >-
+        The paired gateway mints a one-time client pairing code for its own
+        owner on this node (node_pairing_v1), valid for 10 minutes. At most
+        five codes per gateway in an hour.
+      responses:
+        '201':
+          description: Client pairing code created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GatewayClientCode'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /node-pairing-requests:
+    post:
+      operationId: createNodePairingRequest
+      description: >-
+        A client that lost its pairing with another node asks its gateway,
+        through this node, for a client pairing code on that node. The gateway
+        answers with the code sealed to client_key, so this node only relays
+        ciphertext. Requests expire after five minutes; at most five per client
+        in an hour.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NodePairingRequestCreate'}
+      responses:
+        '201':
+          description: Request queued for the gateway.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NodePairingRequestStatus'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /node-pairing-requests/{request_id}:
+    get:
+      operationId: getNodePairingRequest
+      description: The requesting client reads its request; no other device can.
+      parameters:
+        - {name: request_id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Request state.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NodePairingRequestStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /gateways/{gateway_id}/node-pairing-requests:
+    get:
+      operationId: listGatewayNodePairingRequests
+      parameters:
+        - {name: gateway_id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Pending, unexpired requests for this gateway. A pending request also moves the gateway's WebSocket wake marker.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GatewayNodePairingRequestList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /gateways/{gateway_id}/node-pairing-requests/{request_id}/result:
+    post:
+      operationId: completeNodePairingRequest
+      parameters:
+        - {name: gateway_id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: request_id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NodePairingResult'}
+      responses:
+        '200':
+          description: Answer recorded.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NodePairingRequestStatus'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
   /devices/self/push-endpoint:
     put:
       operationId: putPushToken
@@ -1189,6 +1280,59 @@ components:
               slot_index: {type: integer}
               state: {type: string, enum: [pending_local_confirmation, active, unverified]}
               mapping_revision: {type: integer}
+    GatewayClientCode:
+      type: object
+      additionalProperties: false
+      required: [pairing_code, role, expires_at]
+      properties:
+        pairing_code: {type: string, minLength: 16, maxLength: 128}
+        role: {type: string, const: client}
+        expires_at: {type: string, format: date-time}
+    NodePairingRequestCreate:
+      type: object
+      additionalProperties: false
+      required: [gateway_id, target_url, client_key]
+      properties:
+        gateway_id: {type: string, format: uuid}
+        target_url: {type: string, maxLength: 2048, description: The lost node's API base URL as this client knows it.}
+        target_node_id: {type: string, format: uuid, description: The lost node's node_id from its capabilities, when known.}
+        client_key: {type: string, maxLength: 512, description: Base64 X.509 SubjectPublicKeyInfo of a one-time P-256 key.}
+    NodePairingRequestStatus:
+      type: object
+      additionalProperties: false
+      required: [request_id, status]
+      properties:
+        request_id: {type: string, format: uuid}
+        status: {type: string, enum: [pending, fulfilled, failed, expired]}
+        expires_at: {type: string, format: date-time}
+        sealed_code: {type: string, maxLength: 4096, description: The pairing code sealed to client_key (ECDH P-256, HKDF-SHA256, AES-256-GCM).}
+        failure: {type: string, pattern: '^[a-z][a-z_]{0,39}$'}
+    GatewayNodePairingRequestList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [request_id, target_url, target_node_id, client_key, client_name, expires_at]
+            properties:
+              request_id: {type: string, format: uuid}
+              target_url: {type: string, maxLength: 2048}
+              target_node_id: {type: [string, 'null'], format: uuid}
+              client_key: {type: string, maxLength: 512}
+              client_name: {type: string, maxLength: 100}
+              expires_at: {type: string, format: date-time}
+    NodePairingResult:
+      type: object
+      additionalProperties: false
+      description: Exactly one of sealed_code or failure.
+      properties:
+        sealed_code: {type: string, maxLength: 4096}
+        failure: {type: string, pattern: '^[a-z][a-z_]{0,39}$'}
     Capabilities:
       type: object
       additionalProperties: false
@@ -1211,6 +1355,13 @@ components:
         incoming_ring_until_end:
           type: boolean
           description: Gateways may send remaining_ring_ms up to 300000 and end the call when the cellular call ends, so hosts ring until the caller or the network gives up.
+        node_pairing_v1:
+          type: boolean
+          description: Gateways may mint client pairing codes and relay remote re-pairing requests (POST /pairings/client-code, /node-pairing-requests).
+        node_id:
+          type: string
+          format: uuid
+          description: This server's stable identity, the same under every address it is reached at.
         reception_v2:
           type: boolean
           description: >-

@@ -53,6 +53,33 @@ export class NodeAuth {
     );
     return { join_code: code, expires_at: iso(expires) };
   }
+  /**
+   * A one-time client code minted by the paired gateway (node_pairing_v1): a
+   * join code whose gateway slot is already taken, so only a client can claim it.
+   */
+  async createClientCode(p: Principal): Promise<Data> {
+    requireThat(p.role === "gateway", "GATEWAY_REQUIRED", 403);
+    const code = randomId();
+    const hash = await digest(code);
+    const expires = Date.now() + 600_000;
+    this.store.storage.transactionSync(() => {
+      this.store.sql.exec("DELETE FROM node_join WHERE expires<=?", Date.now());
+      requireThat(
+        this.store.sql
+          .exec<{ n: number }>("SELECT COUNT(*) n FROM node_join")
+          .one().n < 100,
+        "JOIN_CAPACITY",
+        409,
+      );
+      this.store.sql.exec(
+        "INSERT INTO node_join(hash,expires,gateway) VALUES (?,?,?)",
+        hash,
+        expires,
+        p.id,
+      );
+    });
+    return { pairing_code: code, role: "client", expires_at: iso(expires) };
+  }
   fromHash(hash: string): Principal {
     const rows = this.store.sql
       .exec<Principal>(

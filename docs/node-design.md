@@ -47,3 +47,17 @@ Homura 稳定 60 秒后才重置退避，验证两端在抖动、网络切换和
 - SQLite 故障/恢复、DO 冷启动、休眠、alarm 重试、旧端 HTTP 与新端 WebSocket 混用。
 
 这些不是只靠 schema 校验即可替代的行为测试。T6 未通过上述集成测试前，不能将 GriefSeed 宣称为可配对节点。
+
+## 远程重新配对（node_pairing_v1）
+
+与 SoulGem 相同的协议（见 SoulGem `docs/mesh.md` 与冻结的 `protocol/openapi.yaml`）：
+
+- `GET /v1/capabilities` 声明 `node_pairing_v1` 和 `node_id`。`node_id` 由 `DEPLOYMENT_ID` 单向派生，升级时不变，
+  使手机与 Homura 用不同地址访问时仍能认出同一个节点；不存储，也不泄露 `DEPLOYMENT_ID`。
+- `POST /v1/pairings/client-code`：已配对的 Homura 生成一个 10 分钟有效的加入码，其网关名额已被占用，
+  因此只能由 client 认领。每个网关每小时最多 5 个。
+- `POST /v1/node-pairing-requests`、`GET /v1/node-pairing-requests/{id}`（client），
+  `GET /v1/gateways/{id}/node-pairing-requests`、`POST .../{request_id}/result`（网关）：中转请求与回执，
+  本节点只保存封装后的密文。新请求经出站队列唤醒网关；每台手机每小时最多 5 次（被拒绝的尝试也计入）。
+  请求 5 分钟过期，一天后清理。
+- 手机登记推送地址时，其他登记了同一地址的 client 设备视为这台手机丢失的旧配对，会被撤销。

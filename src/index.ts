@@ -20,6 +20,23 @@ export interface Env extends SigningConfig {
   TURN_API_TOKEN: string;
   CREDENTIAL_TTL: string;
 }
+/**
+ * This node's stable identity for node_pairing_v1: the same under every
+ * address it is reached at. Derived one-way from DEPLOYMENT_ID, which is kept
+ * across upgrades, so no storage is needed to serve it.
+ */
+async function nodeId(env: Env): Promise<string> {
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode("griefseed-node-id\n" + env.DEPLOYMENT_ID),
+    ),
+  ).slice(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 function stub(env: Env) {
   return env.DEPLOYMENT.get(env.DEPLOYMENT.idFromName("deployment"));
 }
@@ -97,6 +114,8 @@ export default {
           incoming_ring_until_end: true,
           ice_servers_v1: true,
           test_call_v1: true,
+          node_pairing_v1: true,
+          node_id: await nodeId(env),
         });
       if (
         env.NODE_ENABLED === "true" &&
@@ -105,7 +124,7 @@ export default {
       ) {
         // Reject unknown paths before touching the deployment object.
         const routes =
-          /^\/v1\/(?:pairings\/claim|auth\/(?:refresh|revoke)|clients|gateways(?:\/[A-Za-z0-9_-]+\/(?:sims|heartbeat|sim-bindings|events:batch|commands(?:\/[A-Za-z0-9_-]+\/claim)?))?|messages(?:\/[A-Za-z0-9_-]+)?|events(?:\/ack)?|devices\/self\/(?:rtc-capability|reception|push-endpoint(?:\/test)?)|rtc\/(?:control\/(?:ws|capability|incoming(?:-policy)?|test-calls|calls(?:\/[A-Za-z0-9_-]+(?:\/operations)?)?)|legs\/[A-Za-z0-9_-]+)|calls(?:\/[A-Za-z0-9_-]+(?:\/media(?:\/active)?)?)?|ws)$/;
+          /^\/v1\/(?:pairings\/(?:claim|client-code)|node-pairing-requests(?:\/[A-Za-z0-9_-]+)?|auth\/(?:refresh|revoke)|clients|gateways(?:\/[A-Za-z0-9_-]+\/(?:sims|heartbeat|sim-bindings|events:batch|commands(?:\/[A-Za-z0-9_-]+\/claim)?|node-pairing-requests(?:\/[A-Za-z0-9_-]+\/result)?))?|messages(?:\/[A-Za-z0-9_-]+)?|events(?:\/ack)?|devices\/self\/(?:rtc-capability|reception|push-endpoint(?:\/test)?)|rtc\/(?:control\/(?:ws|capability|incoming(?:-policy)?|test-calls|calls(?:\/[A-Za-z0-9_-]+(?:\/operations)?)?)|legs\/[A-Za-z0-9_-]+)|calls(?:\/[A-Za-z0-9_-]+(?:\/media(?:\/active)?)?)?|ws)$/;
         if (!routes.test(path)) return error("NOT_FOUND", 404);
         const publicRoute =
           path === "/v1/pairings/claim" ||

@@ -31,6 +31,9 @@ const extensions = [
   "rtc_control_ws_v1",
   "cold_standby_v1",
 ];
+const NODE_PAIRING_TTL_MS = 5 * 60_000;
+/** Re-pairing requests per client, and client codes per gateway, in an hour. */
+const NODE_PAIRING_HOURLY = 5;
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 const result = (body: unknown, status = 200) => ({ body, status });
 /** HTTP domain adapter. All mutating route work below is synchronous inside one SQLite transaction. */
@@ -55,6 +58,10 @@ export class NodeState {
   sweep() {
     this.store.storage.transactionSync(() => {
       this.expire();
+      this.store.sql.exec(
+        "DELETE FROM node_records WHERE kind='node-pairing' AND json_extract(body,'$.expires_ms')<?",
+        Date.now() - 86400_000,
+      );
       this.rtc.sweep();
       this.budget.cleanup();
     });
@@ -105,6 +112,197 @@ export class NodeState {
     const value = this.store.get("gateway", id);
     requireThat(value, "NOT_FOUND", 404);
     return value;
+  }
+  /**
+   * Remote re-pairing (node_pairing_v1), as SoulGem: a client asks its gateway,
+   * through this node, for a client pairing code on another node; the gateway
+   * answers with the code sealed to the client's one-time key, so this node
+   * only stores ciphertext.
+   */
+  private nodePairing(
+    p: Principal,
+    path: string,
+    method: string,
+    body: Data,
+  ): { body: unknown; status: number } | undefined {
+    if (path === "/v1/node-pairing-requests" && method === "POST") {
+      const gateway = uuid(body.gateway_id);
+      const device = this.store.sql
+        .exec<{
+          state: string;
+          role: string;
+        }>("SELECT state,role FROM node_devices WHERE id=?", gateway)
+        .toArray()[0];
+      requireThat(
+        device?.role === "gateway" && device.state === "active",
+        "NOT_FOUND",
+        404,
+      );
+      const id = crypto.randomUUID();
+      const now = Date.now();
+      this.store.put("node-pairing", id, gateway, {
+        request_id: id,
+        client_id: p.id,
+        gateway_id: gateway,
+        target_url: string(body.target_url),
+        target_node_id:
+          body.target_node_id === undefined
+            ? null
+            : string(body.target_node_id).toLowerCase(),
+        client_key: string(body.client_key),
+        status: "pending",
+        created_ms: now,
+        expires_ms: now + NODE_PAIRING_TTL_MS,
+      });
+      this.store.sql.exec(
+        "INSERT INTO node_outbox(id,device,kind,payload) VALUES (?,?,?,?)",
+        crypto.randomUUID(),
+        gateway,
+        "gateway",
+        canonical({ gateway }),
+      );
+      return result(
+        {
+          request_id: id,
+          status: "pending",
+          expires_at: iso(now + NODE_PAIRING_TTL_MS),
+        },
+        201,
+      );
+    }
+    const read = path.match(/^\/v1\/node-pairing-requests\/([^/]+)$/);
+    if (read && method === "GET") {
+      const request = this.store.get("node-pairing", uuid(read[1]));
+      requireThat(
+        p.role === "client" && request?.client_id === p.id,
+        "NOT_FOUND",
+        404,
+      );
+      const status =
+        request.status === "pending" && Number(request.expires_ms) <= Date.now()
+          ? "expired"
+          : string(request.status);
+      return result({
+        request_id: request.request_id,
+        status,
+        expires_at: iso(Number(request.expires_ms)),
+        ...(request.sealed_code ? { sealed_code: request.sealed_code } : {}),
+        ...(request.failure ? { failure: request.failure } : {}),
+      });
+    }
+    const list = path.match(/^\/v1\/gateways\/([^/]+)\/node-pairing-requests$/);
+    if (list && method === "GET") {
+      const gateway = uuid(list[1]);
+      this.guardGateway(p, gateway);
+      const items = this.store
+        .list("node-pairing", gateway)
+        .filter(
+          (r) => r.status === "pending" && Number(r.expires_ms) > Date.now(),
+        )
+        .map((r) => ({
+          request: r,
+          client: this.store.sql
+            .exec<{
+              name: string;
+              state: string;
+            }>(
+              "SELECT name,state FROM node_devices WHERE id=?",
+              string(r.client_id),
+            )
+            .toArray()[0],
+        }))
+        .filter((r) => r.client?.state === "active")
+        .sort(
+          (a, b) => Number(a.request.created_ms) - Number(b.request.created_ms),
+        )
+        .slice(0, 20)
+        .map(({ request, client }) => ({
+          request_id: request.request_id,
+          target_url: request.target_url,
+          target_node_id: request.target_node_id ?? null,
+          client_key: request.client_key,
+          client_name: client.name,
+          expires_at: iso(Number(request.expires_ms)),
+        }));
+      return result({ items });
+    }
+    const answer = path.match(
+      /^\/v1\/gateways\/([^/]+)\/node-pairing-requests\/([^/]+)\/result$/,
+    );
+    if (answer && method === "POST") {
+      const gateway = uuid(answer[1]);
+      this.guardGateway(p, gateway);
+      validate("NodePairingResult", body);
+      const sealed =
+        body.sealed_code === undefined ? "" : string(body.sealed_code);
+      const failure = body.failure === undefined ? "" : string(body.failure);
+      requireThat(
+        (sealed === "") !== (failure === ""),
+        "INVALID_NODE_PAIRING_RESULT",
+      );
+      const request = this.store.get("node-pairing", uuid(answer[2]));
+      requireThat(request?.gateway_id === gateway, "NOT_FOUND", 404);
+      requireThat(
+        request.status === "pending" && Number(request.expires_ms) > Date.now(),
+        "NODE_PAIRING_REQUEST_CLOSED",
+        409,
+      );
+      const status = sealed ? "fulfilled" : "failed";
+      this.store.put("node-pairing", string(request.request_id), gateway, {
+        ...request,
+        status,
+        ...(sealed ? { sealed_code: sealed } : { failure }),
+      });
+      return result({ request_id: request.request_id, status });
+    }
+    return undefined;
+  }
+  /**
+   * The owner's other client devices that registered the very same push
+   * endpoint are earlier pairings of this same phone whose credentials it
+   * lost: retire them, or they keep receiving every wake-up a second time.
+   */
+  private retireSuperseded(p: Principal): void {
+    const own = this.store.get("push", p.id);
+    if (!own) return;
+    this.store.storage.transactionSync(() => {
+      for (const device of this.store.sql
+        .exec<{
+          id: string;
+        }>(
+          "SELECT id FROM node_devices WHERE role='client' AND state='active' AND id<>?",
+          p.id,
+        )
+        .toArray()) {
+        if (this.store.get("push", device.id)?.endpoint !== own.endpoint)
+          continue;
+        const relay = createHash("sha256")
+          .update("node-relay:" + device.id)
+          .digest("base64url");
+        this.store.sql.exec(
+          "DELETE FROM node_sessions WHERE device=?",
+          device.id,
+        );
+        this.store.sql.exec(
+          "UPDATE node_devices SET state=? WHERE id=?",
+          "revoked",
+          device.id,
+        );
+        this.store.sql.exec(
+          "UPDATE tokens SET revoked=COALESCE(revoked,?) WHERE id=? AND kind=?",
+          Date.now(),
+          relay,
+          "node",
+        );
+        this.store.sql.exec(
+          "UPDATE credentials SET pending=1,next_try=0 WHERE token_id=? AND expires>?",
+          relay,
+          Date.now(),
+        );
+        this.store.remove("ice-cache", device.id);
+        this.store.remove("push", device.id);
+      }
+    });
   }
   private guardGateway(p: Principal, id: string) {
     requireThat(p.role === "gateway" && p.id === id, "GATEWAY_REQUIRED", 403);
@@ -267,9 +465,29 @@ export class NodeState {
         86400_000,
       );
       this.sweep();
+      if (path === "/v1/pairings/client-code" && method === "POST") {
+        requireThat(p.role === "gateway", "GATEWAY_REQUIRED", 403);
+        this.budget.consume(
+          "client-code:" + p.id,
+          NODE_PAIRING_HOURLY,
+          3600_000,
+        );
+        return json(await this.auth.createClientCode(p), 201);
+      }
+      if (path === "/v1/node-pairing-requests" && method === "POST") {
+        this.client(p);
+        validate("NodePairingRequestCreate", body);
+        this.budget.consume(
+          "node-pairing:" + p.id,
+          NODE_PAIRING_HOURLY,
+          3600_000,
+        );
+      }
       if (path.startsWith("/v1/devices/self/push-endpoint")) {
         const response = await this.push.route(request, p);
         this.auth.recheck(p);
+        if (response && method === "PUT" && response.status === 200)
+          this.retireSuperseded(p);
         if (response) return response;
       }
       if (path === "/v1/rtc/ice-servers" && method === "GET") {
@@ -281,6 +499,8 @@ export class NodeState {
       const output = this.store.storage.transactionSync(() => {
         this.auth.recheck(p);
         this.expire();
+        const pairing = this.nodePairing(p, path, method, body);
+        if (pairing) return pairing;
         if (path === "/v1/clients" && method === "GET") {
           this.client(p);
           return result({
