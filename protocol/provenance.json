@@ -1,8 +1,8 @@
 {
   "repository": "KiriKira/SoulGem",
-  "commit": "65bf0e436e1e6ed518ccbfb0cdc8f2923b96e717",
+  "commit": "1bec84831454b6030405526c89f717c77191a1aa",
   "files": {
-    "openapi.yaml": "e665f1704602df27ce1b9f1d76db075e4f0cd410c92a0a6415c859f047a00d7b",
+    "openapi.yaml": "80da16b9e55cda975a67dc73319ce5708175dab4befda0237313d29869cf7153",
     "fixtures/api/call-answered-elsewhere.json": "54c466b30acea7edcefda0e22d2ea26a1815f529933e4446d0c3602309e039cf",
     "fixtures/api/call-ringing-response.json": "00fbaa369a7ea9db1b30798b17da1a80da9624226a8191804c2b50cd0c1f2f6d",
     "fixtures/api/capabilities-response.json": "d3c7b249edd32748890d246eeedf96a90e76f0bc02a52fd11c722cdf3d1ca5ac",
