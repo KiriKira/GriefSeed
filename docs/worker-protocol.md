@@ -37,6 +37,11 @@ HTTP 线格式取自 `protocol/openapi.yaml`；出处及摘要在 `protocol/prov
 设备日操作超额为 429 `RATE_LIMITED`，普通操作等待 Retry-After；结束操作及必要的单呼叫 CAS 读取使用独立受限预算。
 能力回滚/握手 404 或 426 撤销该进程的可选传输能力，回到旧 HTTP 行为。快速开关连接及令牌更新不重置退避，稳定 60 秒后才重置。
 
+`rtc_leg_events_v1`：控制 WebSocket 以 `?events=leg_v1` 握手时，该连接额外收到两种变更通知帧，其他连接一律不发（旧客户端遇到未知帧会断开）：
+`{"version":1,"event":"leg","call_id","leg_id","revision"}` 在信令命令提交和网关上报 `cellular_active` 后发给该 leg 的两端；
+`{"version":1,"event":"media","call_id"}` 在主机选择媒体或对来电执行控制操作后发给网关。通知帧不含 SDP/ICE，收到后仍经已鉴权的
+`GET /rtc/legs/{leg_id}` 或 `GET /calls/{call_id}/media` 读取；被拒绝或回滚的请求不发通知。客户端仍须至少每 30 秒 GET 一次 leg 续期，推送丢失时回到 HTTP 轮询。
+
 `cold_standby_v1`：主节点健康时不对非活动冷备周期探测；主节点失败的同一轮重新认证并探测冷备，再按既有选择策略激活和同步。
 无推送仍有周期主节点检查及 HTTP/wake 恢复。网关约每 60 秒真实提交心跳，持久 ACK 后才推进本地 sequence；不伪造缓存心跳 ACK。
 

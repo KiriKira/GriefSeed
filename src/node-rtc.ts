@@ -20,11 +20,43 @@ const conflict = (ok: unknown) => requireThat(ok, "CALL_STATE_CONFLICT", 409);
 const terminal = (call: Data) =>
   call.state === "ended" || call.state === "unknown";
 type Reply = { body: unknown; status: number; iceFor?: string };
+/** A change notice for the control sockets of these devices that asked for
+ * leg events (rtc_leg_events_v1). It carries no SDP or ICE: a woken device
+ * still reads the leg or the media choice over the authorized routes. */
+export type RTCEvent = { devices: string[]; frame: Data };
 export class NodeRTC {
+  private events: RTCEvent[] = [];
   constructor(
     private store: NodeStore,
     private checkSIM: (gateway: string, sim: string, revision: number) => Data,
   ) {}
+  /** Where a transaction's events start, to drop them if it rolls back. */
+  eventMark(): number {
+    return this.events.length;
+  }
+  /** Removes and returns the queued events from mark on. */
+  takeEvents(mark = 0): RTCEvent[] {
+    return this.events.splice(mark);
+  }
+  private legEvent(leg: Data) {
+    const binding = record(leg.binding);
+    this.events.push({
+      devices: [string(binding.client_id), string(binding.gateway_id)],
+      frame: {
+        version: 1,
+        event: "leg",
+        call_id: binding.call_id,
+        leg_id: binding.leg_id,
+        revision: leg.revision,
+      },
+    });
+  }
+  private mediaEvent(call: Data) {
+    this.events.push({
+      devices: [string(call.gateway_id)],
+      frame: { version: 1, event: "media", call_id: call.call_id },
+    });
+  }
   private save(call: Data) {
     this.store.put("call", string(call.call_id), string(call.gateway_id), call);
   }
@@ -545,6 +577,9 @@ export class NodeRTC {
       const id = uuid(op[1]);
       const call = this.read(p, id);
       const scope = "rtc:" + p.id;
+      // An accept names the host whose media the gateway waits for. Dropped
+      // with the transaction if the operation is refused.
+      if (call.direction === "incoming") this.mediaEvent(call);
       return this.store.replay(
         scope,
         uuid(body.operation_id),
@@ -823,6 +858,7 @@ export class NodeRTC {
           string(call.call_id),
           leg!,
         );
+        this.legEvent(leg!);
         return { body: { cellular_active: true }, status: 200 };
       }
       if (method === "POST" && !media[2]) {
@@ -861,6 +897,7 @@ export class NodeRTC {
             cellular_active: false,
           };
           this.store.put("leg", binding.leg_id, string(call.call_id), leg);
+          this.mediaEvent(call);
         }
       }
       if (!leg && p.role === "gateway" && method === "GET")
@@ -1065,6 +1102,7 @@ export class NodeRTC {
             }
             leg.revision = Number(leg.revision) + 1;
             leg.operations = Number(leg.operations) + 1;
+            this.legEvent(leg);
             if (!["close", "restart"].includes(kind)) {
               const signals = array(leg.signals);
               signals.push({

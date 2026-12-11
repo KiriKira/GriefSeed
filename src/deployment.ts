@@ -168,6 +168,7 @@ export class Deployment extends DurableObject<Env> {
           ),
         );
         this.sockets.recheck();
+        this.sockets.rtcEvents(this.node().rtc.takeEvents());
         this.ctx.waitUntil(this.flushOutbox());
         return response;
       }
@@ -549,6 +550,7 @@ export class Deployment extends DurableObject<Env> {
   ): Promise<void> {
     await this.sockets.message(ws, message);
     this.sockets.recheck();
+    this.sockets.rtcEvents(this.node().rtc.takeEvents());
     await this.flushOutbox();
   }
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {

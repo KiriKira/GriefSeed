@@ -1,7 +1,15 @@
 import { type Data, record, string, requireThat } from "./node-protocol";
 import { error, json, strictJson } from "./http";
 import type { NodeState } from "./node-state";
-type Attachment = { hash: string; device: string; kind: "wake" | "control" };
+import type { RTCEvent } from "./node-rtc";
+/** events: the control socket asked for leg/media notices (rtc_leg_events_v1).
+ * Older clients close on any unknown frame, so nobody gets one unasked. */
+type Attachment = {
+  hash: string;
+  device: string;
+  kind: "wake" | "control";
+  events?: boolean;
+};
 export class NodeSockets {
   constructor(
     private ctx: DurableObjectState,
@@ -27,10 +35,16 @@ export class NodeSockets {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
+    const events =
+      kind === "control" &&
+      (new URL(request.url).searchParams.get("events") || "")
+        .split(",")
+        .includes("leg_v1");
     server.serializeAttachment({
       hash: principal.access_hash,
       device: principal.id,
       kind,
+      ...(events ? { events } : {}),
     } satisfies Attachment);
     if (kind === "wake")
       server.send(
@@ -162,6 +176,25 @@ export class NodeSockets {
               : {}),
           }),
         );
+      } catch {
+        try {
+          ws.close(1008, "session_expired");
+        } catch {}
+      }
+  }
+  /** Sends committed leg/media notices to the control sockets that asked. */
+  rtcEvents(events: RTCEvent[]): void {
+    if (!events.length) return;
+    for (const ws of this.ctx.getWebSockets())
+      try {
+        const attachment = ws.deserializeAttachment() as Attachment;
+        if (attachment.kind !== "control" || !attachment.events) continue;
+        const mine = events.filter((e) =>
+          e.devices.includes(attachment.device),
+        );
+        if (!mine.length) continue;
+        this.node().auth.fromHash(attachment.hash);
+        for (const event of mine) ws.send(JSON.stringify(event.frame));
       } catch {
         try {
           ws.close(1008, "session_expired");

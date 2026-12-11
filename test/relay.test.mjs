@@ -680,6 +680,35 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
       );
       assert.equal(r.status, 200);
     }
+    // rtc_leg_events_v1: only control sockets that ask get leg/media notices.
+    const capabilities = await (
+      await send("/capabilities", "GET", undefined, host.access_token)
+    ).json();
+    assert.ok(capabilities.extensions.includes("rtc_leg_events_v1"));
+    const notices = async (path, token) => {
+      const response = await send(path, "GET", undefined, token, {
+        Upgrade: "websocket",
+      });
+      assert.equal(response.status, 101);
+      const ws = response.webSocket;
+      ws.accept();
+      const frames = [];
+      ws.addEventListener("message", (event) => {
+        const data = JSON.parse(event.data);
+        if (data.event !== "snapshot") frames.push(data);
+      });
+      return { ws, frames };
+    };
+    const hostEvents = await notices(
+      "/rtc/control/ws?events=leg_v1",
+      host.access_token,
+    );
+    const gatewayEvents = await notices(
+      "/rtc/control/ws?events=leg_v1",
+      gateway.access_token,
+    );
+    const gatewayPlain = await notices("/rtc/control/ws", gateway.access_token);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
     const call_id = crypto.randomUUID();
     const callBody = {
       version: 1,
@@ -722,6 +751,11 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
     assert.equal(r.status, 200, await r.clone().text());
     const admission = await r.json();
     assert.equal(admission.ice_servers.length, 1);
+    await settle();
+    assert.deepEqual(gatewayEvents.frames, [
+      { version: 1, event: "media", call_id },
+    ]);
+    assert.deepEqual(hostEvents.frames, []);
     let leg = await (
       await send(
         "/rtc/legs/" + admission.binding.leg_id,
@@ -760,6 +794,36 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
       ).json();
     };
     await signal("offer", host.access_token, "v=0\r\n");
+    await settle();
+    const offerNotice = {
+      version: 1,
+      event: "leg",
+      call_id,
+      leg_id: admission.binding.leg_id,
+      revision: leg.state.snapshot.revision,
+    };
+    assert.deepEqual(gatewayEvents.frames.at(-1), offerNotice);
+    assert.deepEqual(hostEvents.frames, [offerNotice]);
+    // A refused command announces nothing.
+    r = await send(
+      "/rtc/legs/" + admission.binding.leg_id,
+      "POST",
+      {
+        version: 1,
+        call_id,
+        leg_id: admission.binding.leg_id,
+        attempt_id: admission.binding.attempt_id,
+        operation_id: crypto.randomUUID(),
+        generation: 1,
+        revision: leg.state.snapshot.revision - 1,
+        kind: "answer",
+        sdp: "v=0\r\n",
+      },
+      gateway.access_token,
+    );
+    assert.equal(r.status, 409);
+    await settle();
+    assert.deepEqual(hostEvents.frames, [offerNotice]);
     await signal("answer", gateway.access_token, "v=0\r\n");
     assert.equal(leg.state.snapshot.phase, "negotiated");
     call = await operation("dispatch", gateway.access_token);
@@ -772,6 +836,19 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
       gateway.access_token,
     );
     assert.equal(r.status, 200);
+    await settle();
+    assert.deepEqual(hostEvents.frames.at(-1), {
+      version: 1,
+      event: "leg",
+      call_id,
+      leg_id: admission.binding.leg_id,
+      revision: leg.state.snapshot.revision,
+    });
+    assert.equal(hostEvents.frames.length, 3);
+    // A socket that did not ask never sees a notice; it stays open.
+    assert.deepEqual(gatewayPlain.frames, []);
+    assert.equal(gatewayPlain.ws.readyState, 1);
+    for (const { ws } of [hostEvents, gatewayEvents, gatewayPlain]) ws.close();
     call = await operation("active", gateway.access_token);
     assert.equal(call.state, "active");
     call = await operation("hangup", host.access_token);

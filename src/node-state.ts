@@ -30,6 +30,7 @@ const extensions = [
   "client_ping_v1",
   "rtc_control_ws_v1",
   "cold_standby_v1",
+  "rtc_leg_events_v1",
 ];
 const NODE_PAIRING_TTL_MS = 5 * 60_000;
 /** Re-pairing requests per client, and client codes per gateway, in an hour. */
@@ -374,6 +375,8 @@ export class NodeState {
       }
   }
   async fetch(request: Request, supplied?: Principal): Promise<Response> {
+    // RTC events queued from here belong to this request's transaction.
+    let rtcMark: number | undefined;
     try {
       const url = new URL(request.url);
       const path = url.pathname;
@@ -496,6 +499,7 @@ export class NodeState {
         return json(ice);
       }
       const bodyHash = await hash(canonical(body));
+      rtcMark = this.rtc.eventMark();
       const output = this.store.storage.transactionSync(() => {
         this.auth.recheck(p);
         this.expire();
@@ -856,6 +860,7 @@ export class NodeState {
         if (rtc) return rtc;
         throw new NodeError(404, "NOT_FOUND");
       });
+      rtcMark = undefined;
       if (output.status === 204) return new Response(null, { status: 204 });
       if ("iceFor" in output) {
         const ice = await this.ice(p);
@@ -869,6 +874,8 @@ export class NodeState {
       }
       return json(output.body, output.status);
     } catch (failure) {
+      // A refused or rolled-back request announces nothing.
+      if (rtcMark !== undefined) this.rtc.takeEvents(rtcMark);
       if (failure instanceof HttpInputError)
         return error(failure.code, failure.status);
       return failure instanceof NodeError
