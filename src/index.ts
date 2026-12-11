@@ -105,6 +105,7 @@ export default {
             "rtc_control_ws_v1",
             "cold_standby_v1",
             "rtc_leg_events_v1",
+            "rtc_signal_batch_v1",
           ],
           rtc_audio: true,
           rtc_call_control: true,

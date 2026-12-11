@@ -845,6 +845,147 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
       revision: leg.state.snapshot.revision,
     });
     assert.equal(hostEvents.frames.length, 3);
+    // rtc_signal_batch_v1: one request commits every candidate, each with its own sequence.
+    assert.ok(capabilities.extensions.includes("rtc_signal_batch_v1"));
+    const batchIds = [
+      crypto.randomUUID(),
+      crypto.randomUUID(),
+      crypto.randomUUID(),
+    ];
+    const candidateItem = (operation_id, port) => ({
+      operation_id,
+      kind: "candidate",
+      ice: {
+        candidate: `candidate:1 1 UDP 1 192.0.2.1 ${port} typ host`,
+        sdp_mid: "0",
+        sdp_mline_index: 0,
+      },
+    });
+    const batch = {
+      version: 2,
+      call_id,
+      leg_id: admission.binding.leg_id,
+      attempt_id: admission.binding.attempt_id,
+      generation: 1,
+      items: [
+        candidateItem(batchIds[0], 1000),
+        candidateItem(batchIds[1], 1001),
+        { operation_id: batchIds[2], kind: "end_of_candidates" },
+      ],
+    };
+    const before = leg.state.snapshot.revision;
+    r = await send(
+      "/rtc/legs/" + admission.binding.leg_id,
+      "POST",
+      batch,
+      host.access_token,
+    );
+    assert.equal(r.status, 200, await r.clone().text());
+    const batchReply = await r.json();
+    assert.deepEqual(
+      batchReply.acks.map((ack) => ack.revision),
+      [before + 1, before + 2, before + 3],
+    );
+    assert.equal(batchReply.ack.revision, before + 3);
+    assert.equal(batchReply.duplicate, false);
+    const gatewayLeg = await (
+      await send(
+        "/rtc/legs/" + admission.binding.leg_id,
+        "GET",
+        undefined,
+        gateway.access_token,
+      )
+    ).json();
+    assert.deepEqual(
+      gatewayLeg.state.signals
+        .filter((signal) => signal.sequence > before)
+        .map((signal) => [signal.kind, signal.sequence]),
+      [
+        ["candidate", before + 1],
+        ["candidate", before + 2],
+        ["end_of_candidates", before + 3],
+      ],
+    );
+    await settle();
+    // One notice for the whole batch.
+    assert.equal(hostEvents.frames.length, 4);
+    assert.equal(hostEvents.frames.at(-1).revision, before + 3);
+    // A retry returns the original ACKs and announces nothing.
+    r = await send(
+      "/rtc/legs/" + admission.binding.leg_id,
+      "POST",
+      batch,
+      host.access_token,
+    );
+    const retried = await r.json();
+    assert.equal(retried.duplicate, true);
+    assert.deepEqual(retried.ack, batchReply.ack);
+    // A batch with one refused item commits none of them.
+    for (const items of [
+      [],
+      [
+        { operation_id: crypto.randomUUID(), kind: "end_of_candidates" },
+        candidateItem(crypto.randomUUID(), 1),
+      ],
+      [{ operation_id: crypto.randomUUID(), kind: "close" }],
+      [{ ...candidateItem(crypto.randomUUID(), 1), revision: 0 }],
+      // The first item is valid: the refused second one rolls it back too.
+      [
+        candidateItem(crypto.randomUUID(), 1004),
+        {
+          ...candidateItem(crypto.randomUUID(), 1005),
+          ice: { candidate: "a\nb", sdp_mid: "0", sdp_mline_index: 0 },
+        },
+      ],
+    ]) {
+      const refusedAt = (
+        await (
+          await send(
+            "/rtc/legs/" + admission.binding.leg_id,
+            "GET",
+            undefined,
+            gateway.access_token,
+          )
+        ).json()
+      ).state.snapshot.revision;
+      r = await send(
+        "/rtc/legs/" + admission.binding.leg_id,
+        "POST",
+        { ...batch, items },
+        gateway.access_token,
+      );
+      assert.equal(r.status, 400);
+      const after = await (
+        await send(
+          "/rtc/legs/" + admission.binding.leg_id,
+          "GET",
+          undefined,
+          gateway.access_token,
+        )
+      ).json();
+      assert.equal(after.state.snapshot.revision, refusedAt);
+    }
+    // After its end_of_candidates the gateway may send no more.
+    r = await send(
+      "/rtc/legs/" + admission.binding.leg_id,
+      "POST",
+      {
+        ...batch,
+        items: [
+          candidateItem(crypto.randomUUID(), 1002),
+          { operation_id: crypto.randomUUID(), kind: "end_of_candidates" },
+        ],
+      },
+      gateway.access_token,
+    );
+    assert.equal(r.status, 200, await r.clone().text());
+    r = await send(
+      "/rtc/legs/" + admission.binding.leg_id,
+      "POST",
+      { ...batch, items: [candidateItem(crypto.randomUUID(), 1003)] },
+      gateway.access_token,
+    );
+    assert.equal(r.status, 409);
     // A socket that did not ask never sees a notice; it stays open.
     assert.deepEqual(gatewayPlain.frames, []);
     assert.equal(gatewayPlain.ws.readyState, 1);

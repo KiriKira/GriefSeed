@@ -31,6 +31,7 @@ const extensions = [
   "rtc_control_ws_v1",
   "cold_standby_v1",
   "rtc_leg_events_v1",
+  "rtc_signal_batch_v1",
 ];
 const NODE_PAIRING_TTL_MS = 5 * 60_000;
 /** Re-pairing requests per client, and client codes per gateway, in an hour. */
