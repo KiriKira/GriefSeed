@@ -730,6 +730,8 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
         host.access_token,
       )
     ).json();
+    // The admission names the revision the host's offer must carry.
+    assert.equal(admission.revision, leg.state.snapshot.revision);
     const signal = async (kind, token, sdp) => {
       const response = await send(
         "/rtc/legs/" + admission.binding.leg_id,

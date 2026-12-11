@@ -875,6 +875,9 @@ export class NodeRTC {
           rtc_signaling: "https",
           binding: leg.binding,
           cellular_active: leg.cellular_active,
+          // The leg's current signaling revision: a host posts its offer
+          // without reading the leg first. Older clients ignore it.
+          revision: leg.revision,
           ice_servers: [],
         },
         status: 200,
