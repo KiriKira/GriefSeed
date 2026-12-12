@@ -38,10 +38,14 @@ export class NodeRTC {
   takeEvents(mark = 0): RTCEvent[] {
     return this.events.splice(mark);
   }
-  private legEvent(leg: Data) {
+  /** Tells `to` (the side that did not cause the change) that a leg moved on.
+   * The device that committed already has the result in its reply. */
+  private legEvent(leg: Data, to: "client" | "gateway") {
     const binding = record(leg.binding);
     this.events.push({
-      devices: [string(binding.client_id), string(binding.gateway_id)],
+      devices: [
+        string(to === "client" ? binding.client_id : binding.gateway_id),
+      ],
       frame: {
         version: 1,
         event: "leg",
@@ -858,7 +862,8 @@ export class NodeRTC {
           string(call.call_id),
           leg!,
         );
-        this.legEvent(leg!);
+        // Only the host reads cellular_active; the gateway set it.
+        this.legEvent(leg!, "client");
         return { body: { cellular_active: true }, status: 200 };
       }
       if (method === "POST" && !media[2]) {
@@ -1113,7 +1118,7 @@ export class NodeRTC {
         }
         leg.revision = Number(leg.revision) + 1;
         leg.operations = Number(leg.operations) + 1;
-        this.legEvent(leg);
+        this.legEvent(leg, client ? "gateway" : "client");
         if (!["close", "restart"].includes(kind)) {
           const signals = array(leg.signals);
           signals.push({

@@ -803,7 +803,8 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
       revision: leg.state.snapshot.revision,
     };
     assert.deepEqual(gatewayEvents.frames.at(-1), offerNotice);
-    assert.deepEqual(hostEvents.frames, [offerNotice]);
+    // The sender already has its ACK: no echo of its own commit.
+    assert.deepEqual(hostEvents.frames, []);
     // A refused command announces nothing.
     r = await send(
       "/rtc/legs/" + admission.binding.leg_id,
@@ -823,8 +824,16 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
     );
     assert.equal(r.status, 409);
     await settle();
-    assert.deepEqual(hostEvents.frames, [offerNotice]);
+    assert.deepEqual(hostEvents.frames, []);
+    const gatewayNotices = gatewayEvents.frames.length;
     await signal("answer", gateway.access_token, "v=0\r\n");
+    await settle();
+    assert.equal(
+      hostEvents.frames.at(-1).revision,
+      leg.state.snapshot.revision,
+    );
+    assert.equal(hostEvents.frames.length, 1);
+    assert.equal(gatewayEvents.frames.length, gatewayNotices);
     assert.equal(leg.state.snapshot.phase, "negotiated");
     call = await operation("dispatch", gateway.access_token);
     assert.equal(call.dispatched, true);
@@ -844,7 +853,9 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
       leg_id: admission.binding.leg_id,
       revision: leg.state.snapshot.revision,
     });
-    assert.equal(hostEvents.frames.length, 3);
+    // cellular_active is for the host alone.
+    assert.equal(hostEvents.frames.length, 2);
+    assert.equal(gatewayEvents.frames.length, gatewayNotices);
     // rtc_signal_batch_v1: one request commits every candidate, each with its own sequence.
     assert.ok(capabilities.extensions.includes("rtc_signal_batch_v1"));
     const batchIds = [
@@ -907,9 +918,10 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
       ],
     );
     await settle();
-    // One notice for the whole batch.
-    assert.equal(hostEvents.frames.length, 4);
-    assert.equal(hostEvents.frames.at(-1).revision, before + 3);
+    // One notice for the whole batch, to the peer only.
+    assert.equal(gatewayEvents.frames.length, gatewayNotices + 1);
+    assert.equal(gatewayEvents.frames.at(-1).revision, before + 3);
+    assert.equal(hostEvents.frames.length, 2);
     // A retry returns the original ACKs and announces nothing.
     r = await send(
       "/rtc/legs/" + admission.binding.leg_id,
@@ -920,6 +932,8 @@ test("experimental node pairs each role once, rotates sessions recoverably, bind
     const retried = await r.json();
     assert.equal(retried.duplicate, true);
     assert.deepEqual(retried.ack, batchReply.ack);
+    await settle();
+    assert.equal(gatewayEvents.frames.length, gatewayNotices + 1);
     // A batch with one refused item commits none of them.
     for (const items of [
       [],
