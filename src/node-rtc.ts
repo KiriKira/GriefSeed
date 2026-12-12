@@ -20,11 +20,47 @@ const conflict = (ok: unknown) => requireThat(ok, "CALL_STATE_CONFLICT", 409);
 const terminal = (call: Data) =>
   call.state === "ended" || call.state === "unknown";
 type Reply = { body: unknown; status: number; iceFor?: string };
+/** A change notice for the control sockets of these devices that asked for
+ * leg events (rtc_leg_events_v1). It carries no SDP or ICE: a woken device
+ * still reads the leg or the media choice over the authorized routes. */
+export type RTCEvent = { devices: string[]; frame: Data };
 export class NodeRTC {
+  private events: RTCEvent[] = [];
   constructor(
     private store: NodeStore,
     private checkSIM: (gateway: string, sim: string, revision: number) => Data,
   ) {}
+  /** Where a transaction's events start, to drop them if it rolls back. */
+  eventMark(): number {
+    return this.events.length;
+  }
+  /** Removes and returns the queued events from mark on. */
+  takeEvents(mark = 0): RTCEvent[] {
+    return this.events.splice(mark);
+  }
+  /** Tells `to` (the side that did not cause the change) that a leg moved on.
+   * The device that committed already has the result in its reply. */
+  private legEvent(leg: Data, to: "client" | "gateway") {
+    const binding = record(leg.binding);
+    this.events.push({
+      devices: [
+        string(to === "client" ? binding.client_id : binding.gateway_id),
+      ],
+      frame: {
+        version: 1,
+        event: "leg",
+        call_id: binding.call_id,
+        leg_id: binding.leg_id,
+        revision: leg.revision,
+      },
+    });
+  }
+  private mediaEvent(call: Data) {
+    this.events.push({
+      devices: [string(call.gateway_id)],
+      frame: { version: 1, event: "media", call_id: call.call_id },
+    });
+  }
   private save(call: Data) {
     this.store.put("call", string(call.call_id), string(call.gateway_id), call);
   }
@@ -545,6 +581,9 @@ export class NodeRTC {
       const id = uuid(op[1]);
       const call = this.read(p, id);
       const scope = "rtc:" + p.id;
+      // An accept names the host whose media the gateway waits for. Dropped
+      // with the transaction if the operation is refused.
+      if (call.direction === "incoming") this.mediaEvent(call);
       return this.store.replay(
         scope,
         uuid(body.operation_id),
@@ -823,6 +862,8 @@ export class NodeRTC {
           string(call.call_id),
           leg!,
         );
+        // Only the host reads cellular_active; the gateway set it.
+        this.legEvent(leg!, "client");
         return { body: { cellular_active: true }, status: 200 };
       }
       if (method === "POST" && !media[2]) {
@@ -861,6 +902,7 @@ export class NodeRTC {
             cellular_active: false,
           };
           this.store.put("leg", binding.leg_id, string(call.call_id), leg);
+          this.mediaEvent(call);
         }
       }
       if (!leg && p.role === "gateway" && method === "GET")
@@ -875,6 +917,9 @@ export class NodeRTC {
           rtc_signaling: "https",
           binding: leg.binding,
           cellular_active: leg.cellular_active,
+          // The leg's current signaling revision: a host posts its offer
+          // without reading the leg first. Older clients ignore it.
+          revision: leg.revision,
           ice_servers: [],
         },
         status: 200,
@@ -918,187 +963,274 @@ export class NodeRTC {
           status: 200,
         };
       }
-      if (method === "POST") {
-        validate("RTCSignalCommand", body);
-        const allowed = [
-          "version",
-          "call_id",
-          "leg_id",
-          "attempt_id",
-          "operation_id",
-          "generation",
-          "revision",
-          "kind",
-          "sdp",
-          "ice",
-        ];
-        requireThat(
-          Object.keys(body).every((k) => allowed.includes(k)) &&
-            body.version === 1,
-          "RTC_INVALID",
-        );
-        requireThat(
-          body.call_id === binding.call_id &&
-            body.leg_id === binding.leg_id &&
-            body.attempt_id === binding.attempt_id,
-          "RTC_FORBIDDEN",
-          403,
-        );
-        const kind = string(body.kind);
-        const client = p.id === binding.client_id;
-        const side = client ? "client" : "gateway";
-        const rev = integer(body.revision);
-        const generation = integer(body.generation);
-        const op = string(body.operation_id);
-        requireThat(
-          [
-            "offer",
-            "answer",
-            "candidate",
-            "end_of_candidates",
-            "restart",
-            "close",
-          ].includes(kind) &&
-            generation >= 1 &&
-            generation <= 8,
-          "RTC_INVALID",
-        );
-        if (kind === "offer" || kind === "answer")
-          requireThat(
-            rev >= 1 &&
-              typeof body.sdp === "string" &&
-              new TextEncoder().encode(body.sdp).length <= 65536 &&
-              body.sdp.length > 0 &&
-              !body.sdp.includes("\0") &&
-              body.ice === undefined,
-            "RTC_INVALID",
-          );
-        else {
-          requireThat(
-            body.sdp === undefined &&
-              (kind === "restart" ? rev >= 1 : rev === 0),
-            "RTC_INVALID",
-          );
-          if (kind === "candidate") {
-            const ice = record(body.ice);
-            requireThat(
-              Object.keys(ice).length === 3 &&
-                typeof ice.candidate === "string" &&
-                ice.candidate.length > 0 &&
-                new TextEncoder().encode(ice.candidate).length <= 2048 &&
-                !/[\r\n\0]/.test(ice.candidate) &&
-                typeof ice.sdp_mid === "string" &&
-                /^[A-Za-z0-9_-]{1,128}$/.test(ice.sdp_mid) &&
-                Number.isSafeInteger(ice.sdp_mline_index) &&
-                Number(ice.sdp_mline_index) >= 0 &&
-                Number(ice.sdp_mline_index) <= 15,
-              "RTC_INVALID",
-            );
-          } else requireThat(body.ice === undefined, "RTC_INVALID");
-        }
-        return this.store.replay(
-          `signal:${binding.leg_id}:${p.id}`,
-          op,
-          sha(body),
-          () => {
-            requireThat(leg.phase !== "closed", "RTC_CLOSED", 410);
-            requireThat(
-              Number(leg.authorized) > Date.now() &&
-                (kind === "close" ||
-                  leg.phase === "negotiated" ||
-                  Number(leg.negotiation) > Date.now()),
-              "RTC_EXPIRED",
-              410,
-            );
-            conflict(
-              kind === "close"
-                ? generation <= Number(leg.generation)
-                : generation === leg.generation,
-            );
-            if (["offer", "answer", "restart"].includes(kind))
-              conflict(rev === leg.revision);
-            requireThat(
-              Number(leg.operations) < 2304 || kind === "close",
-              "RTC_LIMIT",
-              429,
-            );
-            if (kind === "offer") {
-              requireThat(client, "RTC_FORBIDDEN", 403);
-              conflict(leg.phase === "waiting_offer");
-              leg.phase = "waiting_answer";
-            }
-            if (kind === "answer") {
-              requireThat(!client, "RTC_FORBIDDEN", 403);
-              conflict(leg.phase === "waiting_answer");
-              leg.phase = "negotiated";
-            }
-            if (kind === "candidate" || kind === "end_of_candidates") {
-              const ended = record(leg.ended);
-              conflict(!ended[side]);
-              if (kind === "candidate") {
-                const counts = record(leg.candidates);
-                requireThat(Number(counts[side]) < 128, "RTC_LIMIT", 429);
-                counts[side] = Number(counts[side]) + 1;
-              } else ended[side] = true;
-            }
-            if (kind === "restart") {
-              requireThat(client, "RTC_FORBIDDEN", 403);
-              conflict(leg.phase === "negotiated");
-              requireThat(Number(leg.generation) < 8, "RTC_LIMIT", 429);
-              leg.generation = Number(leg.generation) + 1;
-              leg.phase = "waiting_offer";
-              leg.negotiation = Math.min(
-                Date.now() + 30_000,
-                Number(leg.authorized),
-              );
-              leg.signals = [];
-              leg.candidates = { client: 0, gateway: 0 };
-              leg.ended = { client: false, gateway: false };
-            }
-            if (kind === "close") {
-              leg.phase = "closed";
-              leg.reason = "participant_closed";
-              leg.signals = [];
-            }
-            leg.revision = Number(leg.revision) + 1;
-            leg.operations = Number(leg.operations) + 1;
-            if (!["close", "restart"].includes(kind)) {
-              const signals = array(leg.signals);
-              signals.push({
-                sequence: leg.revision,
-                sender_id: p.id,
-                recipient_id: client ? binding.gateway_id : binding.client_id,
-                generation: body.generation,
-                kind,
-                ...(body.sdp !== undefined ? { sdp: body.sdp } : {}),
-                ...(body.ice !== undefined ? { ice: body.ice } : {}),
-                expires_at: iso(
-                  Math.min(Date.now() + 15_000, Number(leg.authorized)),
-                ),
-              });
-              leg.signals = signals;
-            }
-            this.store.put(
-              "leg",
-              string(binding.leg_id),
-              string(binding.call_id),
-              leg,
-            );
-            return {
-              body: {
-                ack: {
-                  operation_id: op,
-                  revision: leg.revision,
-                  generation: leg.generation,
-                },
-              },
-              status: 200,
-            };
-          },
-        );
-      }
+      if (method === "POST")
+        return body.version === 2
+          ? this.signalBatch(p, leg, binding, body)
+          : this.signalCommand(p, leg, binding, body);
     }
     return undefined;
+  }
+  /** Validates and commits one v1 signaling command on this leg. */
+  private signalCommand(
+    p: Principal,
+    leg: Data,
+    binding: Data,
+    body: Data,
+  ): Reply {
+    validate("RTCSignalCommand", body);
+    const allowed = [
+      "version",
+      "call_id",
+      "leg_id",
+      "attempt_id",
+      "operation_id",
+      "generation",
+      "revision",
+      "kind",
+      "sdp",
+      "ice",
+    ];
+    requireThat(
+      Object.keys(body).every((k) => allowed.includes(k)) && body.version === 1,
+      "RTC_INVALID",
+    );
+    requireThat(
+      body.call_id === binding.call_id &&
+        body.leg_id === binding.leg_id &&
+        body.attempt_id === binding.attempt_id,
+      "RTC_FORBIDDEN",
+      403,
+    );
+    const kind = string(body.kind);
+    const client = p.id === binding.client_id;
+    const side = client ? "client" : "gateway";
+    const rev = integer(body.revision);
+    const generation = integer(body.generation);
+    const op = string(body.operation_id);
+    requireThat(
+      [
+        "offer",
+        "answer",
+        "candidate",
+        "end_of_candidates",
+        "restart",
+        "close",
+      ].includes(kind) &&
+        generation >= 1 &&
+        generation <= 8,
+      "RTC_INVALID",
+    );
+    if (kind === "offer" || kind === "answer")
+      requireThat(
+        rev >= 1 &&
+          typeof body.sdp === "string" &&
+          new TextEncoder().encode(body.sdp).length <= 65536 &&
+          body.sdp.length > 0 &&
+          !body.sdp.includes("\0") &&
+          body.ice === undefined,
+        "RTC_INVALID",
+      );
+    else {
+      requireThat(
+        body.sdp === undefined && (kind === "restart" ? rev >= 1 : rev === 0),
+        "RTC_INVALID",
+      );
+      if (kind === "candidate") {
+        const ice = record(body.ice);
+        requireThat(
+          Object.keys(ice).length === 3 &&
+            typeof ice.candidate === "string" &&
+            ice.candidate.length > 0 &&
+            new TextEncoder().encode(ice.candidate).length <= 2048 &&
+            !/[\r\n\0]/.test(ice.candidate) &&
+            typeof ice.sdp_mid === "string" &&
+            /^[A-Za-z0-9_-]{1,128}$/.test(ice.sdp_mid) &&
+            Number.isSafeInteger(ice.sdp_mline_index) &&
+            Number(ice.sdp_mline_index) >= 0 &&
+            Number(ice.sdp_mline_index) <= 15,
+          "RTC_INVALID",
+        );
+      } else requireThat(body.ice === undefined, "RTC_INVALID");
+    }
+    return this.store.replay(
+      `signal:${binding.leg_id}:${p.id}`,
+      op,
+      sha(body),
+      () => {
+        requireThat(leg.phase !== "closed", "RTC_CLOSED", 410);
+        requireThat(
+          Number(leg.authorized) > Date.now() &&
+            (kind === "close" ||
+              leg.phase === "negotiated" ||
+              Number(leg.negotiation) > Date.now()),
+          "RTC_EXPIRED",
+          410,
+        );
+        conflict(
+          kind === "close"
+            ? generation <= Number(leg.generation)
+            : generation === leg.generation,
+        );
+        if (["offer", "answer", "restart"].includes(kind))
+          conflict(rev === leg.revision);
+        requireThat(
+          Number(leg.operations) < 2304 || kind === "close",
+          "RTC_LIMIT",
+          429,
+        );
+        if (kind === "offer") {
+          requireThat(client, "RTC_FORBIDDEN", 403);
+          conflict(leg.phase === "waiting_offer");
+          leg.phase = "waiting_answer";
+        }
+        if (kind === "answer") {
+          requireThat(!client, "RTC_FORBIDDEN", 403);
+          conflict(leg.phase === "waiting_answer");
+          leg.phase = "negotiated";
+        }
+        if (kind === "candidate" || kind === "end_of_candidates") {
+          const ended = record(leg.ended);
+          conflict(!ended[side]);
+          if (kind === "candidate") {
+            const counts = record(leg.candidates);
+            requireThat(Number(counts[side]) < 128, "RTC_LIMIT", 429);
+            counts[side] = Number(counts[side]) + 1;
+          } else ended[side] = true;
+        }
+        if (kind === "restart") {
+          requireThat(client, "RTC_FORBIDDEN", 403);
+          conflict(leg.phase === "negotiated");
+          requireThat(Number(leg.generation) < 8, "RTC_LIMIT", 429);
+          leg.generation = Number(leg.generation) + 1;
+          leg.phase = "waiting_offer";
+          leg.negotiation = Math.min(
+            Date.now() + 30_000,
+            Number(leg.authorized),
+          );
+          leg.signals = [];
+          leg.candidates = { client: 0, gateway: 0 };
+          leg.ended = { client: false, gateway: false };
+        }
+        if (kind === "close") {
+          leg.phase = "closed";
+          leg.reason = "participant_closed";
+          leg.signals = [];
+        }
+        leg.revision = Number(leg.revision) + 1;
+        leg.operations = Number(leg.operations) + 1;
+        this.legEvent(leg, client ? "gateway" : "client");
+        if (!["close", "restart"].includes(kind)) {
+          const signals = array(leg.signals);
+          signals.push({
+            sequence: leg.revision,
+            sender_id: p.id,
+            recipient_id: client ? binding.gateway_id : binding.client_id,
+            generation: body.generation,
+            kind,
+            ...(body.sdp !== undefined ? { sdp: body.sdp } : {}),
+            ...(body.ice !== undefined ? { ice: body.ice } : {}),
+            expires_at: iso(
+              Math.min(Date.now() + 15_000, Number(leg.authorized)),
+            ),
+          });
+          leg.signals = signals;
+        }
+        this.store.put(
+          "leg",
+          string(binding.leg_id),
+          string(binding.call_id),
+          leg,
+        );
+        return {
+          body: {
+            ack: {
+              operation_id: op,
+              revision: leg.revision,
+              generation: leg.generation,
+            },
+          },
+          status: 200,
+        };
+      },
+    );
+  }
+  /**
+   * A version 2 trickle-ICE batch (rtc_signal_batch_v1): up to 32 candidate
+   * items, optionally ending in end_of_candidates. Each item is the exact v1
+   * command it stands for, with its own operation_id, ACK and sequence, and
+   * the same limits; the surrounding transaction commits all or none. One leg
+   * notice covers the batch.
+   */
+  private signalBatch(
+    p: Principal,
+    leg: Data,
+    binding: Data,
+    body: Data,
+  ): Reply {
+    const keys = [
+      "version",
+      "call_id",
+      "leg_id",
+      "attempt_id",
+      "generation",
+      "items",
+    ];
+    requireThat(
+      Object.keys(body).length === keys.length &&
+        keys.every((k) => k in body) &&
+        Array.isArray(body.items) &&
+        body.items.length >= 1 &&
+        body.items.length <= 32,
+      "RTC_INVALID",
+    );
+    const items = body.items as unknown[];
+    const seen = new Set<string>();
+    const commands = items.map((raw, index) => {
+      requireThat(
+        raw && typeof raw === "object" && !Array.isArray(raw),
+        "RTC_INVALID",
+      );
+      const item = raw as Data;
+      const op = item.operation_id;
+      requireThat(
+        Object.keys(item).every((k) =>
+          ["operation_id", "kind", "ice"].includes(k),
+        ) &&
+          typeof op === "string" &&
+          !seen.has(op) &&
+          (item.kind === "candidate" ||
+            (item.kind === "end_of_candidates" && index === items.length - 1)),
+        "RTC_INVALID",
+      );
+      seen.add(op as string);
+      return {
+        version: 1,
+        call_id: body.call_id,
+        leg_id: body.leg_id,
+        attempt_id: body.attempt_id,
+        operation_id: op,
+        generation: body.generation,
+        revision: 0,
+        kind: item.kind,
+        ...(item.ice !== undefined ? { ice: item.ice } : {}),
+      } as Data;
+    });
+    const before = Number(leg.revision);
+    const mark = this.events.length;
+    const acks = commands.map(
+      (command) =>
+        record(this.signalCommand(p, leg, binding, command).body).ack,
+    );
+    const last = this.events.splice(mark).pop();
+    if (last) this.events.push(last);
+    return {
+      body: {
+        acks,
+        ack: acks[acks.length - 1],
+        duplicate: Number(leg.revision) === before,
+      },
+      status: 200,
+    };
   }
   private legSnapshot(leg: Data): Data {
     return {
